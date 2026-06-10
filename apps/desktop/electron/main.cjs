@@ -1278,7 +1278,8 @@ function runGit(args, options = {}) {
     const child = spawn(resolveGitBinary(), IS_WINDOWS ? ['-c', 'windows.appendAtomically=false', ...args] : args, {
       cwd: options.cwd,
       env: { ...process.env, ...(options.env || {}), GIT_TERMINAL_PROMPT: '0' },
-      stdio: ['ignore', 'pipe', 'pipe']
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true // no flashing console window for the central git wrapper
     })
 
     let stdout = ''
@@ -1678,7 +1679,8 @@ function runStreamedUpdate(command, args, { cwd, env, stage } = {}) {
       child = spawn(command, args, {
         cwd,
         env: { ...process.env, ...(env || {}) },
-        stdio: ['ignore', 'pipe', 'pipe']
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true // update output streams to the app UI, not a console
       })
     } catch (err) {
       resolve({ code: 1, error: err.message })
@@ -2626,7 +2628,7 @@ function fetchHtmlTitleWithCurl(rawUrl) {
       '--raw',
       url
     ]
-    const child = spawn('curl', args, { stdio: ['ignore', 'pipe', 'ignore'] })
+    const child = spawn('curl', args, { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true })
     const chunks = []
     let bytes = 0
 
@@ -4456,7 +4458,8 @@ async function spawnPoolBackend(profile, entry) {
       HERMES_WEB_DIST: webDist
     },
     shell: backend.shell,
-    stdio: ['ignore', 'pipe', 'pipe']
+    stdio: ['ignore', 'pipe', 'pipe'],
+    windowsHide: true // headless backend — never flash a console window
   })
   entry.process = child
   entry.port = port
@@ -4658,7 +4661,8 @@ async function startHermes() {
         HERMES_WEB_DIST: webDist
       },
       shell: backend.shell,
-      stdio: ['ignore', 'pipe', 'pipe']
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true // headless backend — never flash a console window
     })
 
     hermesProcess.stdout.on('data', rememberLog)
