@@ -2926,6 +2926,31 @@ def recompute_ready(
                 # legitimate exit (it emits ``"unblocked"`` which flips
                 # this predicate back).
                 continue
+            # P0-KANBAN-REPROMOTION-LOOP: never auto-promote a task that
+            # has ever been completed.  The primary guard is in
+            # check_respawn_guard, but this prevents the "promoted" event
+            # from being emitted and catches tasks recreated by the
+            # kanban bridge without a manual reopen.
+            if conn.execute(
+                "SELECT 1 FROM task_runs "
+                "WHERE task_id = ? AND outcome = 'completed' LIMIT 1",
+                (task_id,),
+            ).fetchone():
+                last_completed = conn.execute(
+                    "SELECT MAX(ended_at) FROM task_runs "
+                    "WHERE task_id = ? AND outcome = 'completed'",
+                    (task_id,),
+                ).fetchone()[0]
+                if last_completed:
+                    manual_reopen = conn.execute(
+                        "SELECT 1 FROM task_events "
+                        "WHERE task_id = ? "
+                        "AND kind IN ('promoted_manual', 'unblocked') "
+                        "AND created_at > ? LIMIT 1",
+                        (task_id, last_completed),
+                    ).fetchone()
+                    if not manual_reopen:
+                        continue
             parents = conn.execute(
                 "SELECT t.status FROM tasks t "
                 "JOIN task_links l ON l.parent_id = t.id "
@@ -2948,6 +2973,29 @@ def recompute_ready(
                         int(task_limit) if task_limit is not None
                         else int(failure_limit)
                     )
+                    # The circuit breaker can trip at a lower limit than
+                    # the global default (e.g. failure_limit=1 for
+                    # protocol violations in detect_crashed_workers).
+                    # Read the most recent gave_up event's effective_limit
+                    # and use the more restrictive (lower) of the two,
+                    # so recompute_ready never re-promotes a task that
+                    # the breaker already decided is terminal (#35072).
+                    gave_up_row = conn.execute(
+                        "SELECT payload FROM task_events "
+                        "WHERE task_id = ? AND kind = 'gave_up' "
+                        "ORDER BY id DESC LIMIT 1",
+                        (task_id,),
+                    ).fetchone()
+                    if gave_up_row and gave_up_row["payload"]:
+                        try:
+                            gave_up = json.loads(gave_up_row["payload"])
+                            gave_up_limit = gave_up.get("effective_limit")
+                            if gave_up_limit is not None:
+                                gave_up_limit = int(gave_up_limit)
+                                if gave_up_limit < effective_limit:
+                                    effective_limit = gave_up_limit
+                        except (json.JSONDecodeError, ValueError, TypeError):
+                            pass
                     if failures >= effective_limit:
                         continue
                     conn.execute(
@@ -3321,6 +3369,50 @@ def release_stale_claims(
             _append_event(
                 conn, row["id"], "reclaimed",
                 payload,
+                run_id=run_id,
+            )
+            reclaimed += 1
+
+    # Orphan backstop (wedge fix, live 2026-06-08): a 'running' task with NO
+    # claim_expires is INVISIBLE to the TTL reclaim above (its WHERE requires
+    # ``claim_expires IS NOT NULL``). Such rows arise when a worker crashes or
+    # the gateway restarts mid-task and leaves the task 'running' with
+    # claim_expires / worker_pid / last_heartbeat_at all NULL. With no timestamp
+    # to age out, they accumulate and saturate ``max_in_progress``, wedging the
+    # dispatcher ("0 workers spawned, ready queue non-empty" — seen live: 6 such
+    # rows pinned a 4-slot cap for ~7.6h until manually reset). Reclaim any
+    # running task that has no valid claim AND no recorded worker PID (no live
+    # worker is possible) back to 'ready' so it re-dispatches. Runs every tick,
+    # so orphans are cleared within one dispatch pass and never accumulate.
+    orphans = conn.execute(
+        "SELECT id, current_run_id FROM tasks "
+        "WHERE status = 'running' AND claim_expires IS NULL "
+        "  AND worker_pid IS NULL"
+    ).fetchall()
+    for row in orphans:
+        with write_txn(conn):
+            run_id = row["current_run_id"]
+            cur = conn.execute(
+                "UPDATE tasks SET status = 'ready', claim_lock = NULL, "
+                "claim_expires = NULL, worker_pid = NULL, current_run_id = NULL, "
+                "started_at = NULL "
+                "WHERE id = ? AND status = 'running' AND claim_expires IS NULL "
+                "  AND worker_pid IS NULL",
+                (row["id"],),
+            )
+            if cur.rowcount != 1:
+                continue
+            if run_id is not None:
+                conn.execute(
+                    "UPDATE task_runs SET status = 'reclaimed', "
+                    "    outcome = 'reclaimed', ended_at = ?, "
+                    "    error = COALESCE(error, 'orphaned_running_null_claim') "
+                    "WHERE id = ? AND status = 'running'",
+                    (now, run_id),
+                )
+            _append_event(
+                conn, row["id"], "reclaimed",
+                {"reason": "orphaned_running_null_claim", "now": now},
                 run_id=run_id,
             )
             reclaimed += 1
@@ -4905,7 +4997,8 @@ class DispatchResult:
     """Tasks skipped by the respawn guard, as ``(task_id, reason)`` pairs.
 
     Reasons: ``"blocker_auth"`` (quota/auth error — also auto-blocked),
-    ``"recent_success"`` (completed run within guard window),
+    ``"already_completed"`` (completed run exists — permanent guard),
+    ``"rate_limit_cooldown"`` (rate-limit cooldown active),
     ``"active_pr"`` (GitHub PR URL in a recent comment)."""
     rate_limited: list[str] = field(default_factory=list)
     """Task ids whose workers bailed on a provider rate-limit / quota wall
@@ -5879,10 +5972,12 @@ def check_respawn_guard(conn: sqlite3.Connection, task_id: str) -> Optional[str]
         blocks via the normal path — but a transient 429 gets a few
         ticks of recovery first.
 
-    ``"recent_success"``
-        A completed run exists within ``_RESPAWN_GUARD_SUCCESS_WINDOW``
-        seconds.  Useful work already succeeded for this task; wait for
-        human review rather than immediately re-spawning.
+    ``"already_completed"``
+        A completed run exists for this task.  Useful work already
+        succeeded; NEVER auto-re-dispatch unless a human explicitly
+        reopens the task (``promoted_manual`` / ``unblocked``).
+        P0-KANBAN-REPROMOTION-LOOP: this is a permanent guard, not a
+        time-windowed one.
 
     ``"active_pr"``
         A GitHub PR URL appears in a recent task comment (within
@@ -5944,14 +6039,29 @@ def check_respawn_guard(conn: sqlite3.Connection, task_id: str) -> Optional[str]
     if err and _RESPAWN_BLOCKER_RE.search(err):
         return "blocker_auth"
 
-    # 3. Completed run within guard window — proof of recent success.
-    cutoff = now - _RESPAWN_GUARD_SUCCESS_WINDOW
-    if conn.execute(
-        "SELECT id FROM task_runs "
-        "WHERE task_id = ? AND outcome = 'completed' AND ended_at >= ?",
-        (task_id, cutoff),
-    ).fetchone():
-        return "recent_success"
+    # 3. Completed run exists — proof of prior success.
+    # NEVER auto-re-dispatch a task that has ever been completed,
+    # unless a human explicitly reopened it (promoted_manual / unblocked)
+    # after that completion.  Without this permanent guard, completed
+    # tasks recreated by the kanban bridge (or other mechanisms) would
+    # be re-dispatched once the old 1-hour window expires, causing the
+    # repromotion loop documented in #P0-KANBAN-REPROMOTION-LOOP.
+    last_completed_ts = conn.execute(
+        "SELECT MAX(ended_at) FROM task_runs "
+        "WHERE task_id = ? AND outcome = 'completed'",
+        (task_id,),
+    ).fetchone()[0]
+    if last_completed_ts is not None:
+        # Allow manual override: if a human explicitly promoted or
+        # unblocked this task after its last completion, let it through.
+        manual_reopen = conn.execute(
+            "SELECT 1 FROM task_events "
+            "WHERE task_id = ? AND kind IN ('promoted_manual', 'unblocked') "
+            "AND created_at > ? LIMIT 1",
+            (task_id, last_completed_ts),
+        ).fetchone()
+        if not manual_reopen:
+            return "already_completed"
 
     # 4. GitHub PR URL in a recent comment — prior worker already opened a PR.
     pr_cutoff = now - _RESPAWN_GUARD_PR_WINDOW
